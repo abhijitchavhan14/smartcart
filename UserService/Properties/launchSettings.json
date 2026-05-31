@@ -1,0 +1,13 @@
+{
+  "profiles": {
+    "UserService": {
+      "commandName": "Project",
+      "launchBrowser": true,
+      "environmentVariables": {
+        "ASPNETCORE_ENVIRONMENT": "Development"
+      },
+      "launchUrl": "Swagger",
+      "applicationUrl": "https://localhost:5001;http://localhost:49973"
+    }
+  }
+}
