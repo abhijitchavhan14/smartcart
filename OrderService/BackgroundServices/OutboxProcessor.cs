@@ -1,100 +1,86 @@
+using System.Text;
+using System.Text.Json;
+using RabbitMQ.Client;
 using OrderService.Repositories;
 
 namespace OrderService.BackgroundServices;
 
-/// <summary>
-/// Polls OutboxEvents table every 5 seconds and publishes unprocessed events.
-/// This is the key piece of the Outbox Pattern — guarantees events are published
-/// even if the service crashed after the DB commit but before the publish.
-/// </summary>
 public class OutboxProcessor : BackgroundService
 {
     private readonly IServiceScopeFactory _scopeFactory;
+    private readonly IConfiguration       _config;
     private readonly ILogger<OutboxProcessor> _logger;
     private readonly TimeSpan _interval = TimeSpan.FromSeconds(5);
+    private const string ExchangeName = "smartcart";
 
-    public OutboxProcessor(
-        IServiceScopeFactory scopeFactory,
-        ILogger<OutboxProcessor> logger)
+    public OutboxProcessor(IServiceScopeFactory scopeFactory, IConfiguration config, ILogger<OutboxProcessor> logger)
     {
         _scopeFactory = scopeFactory;
+        _config       = config;
         _logger       = logger;
     }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        _logger.LogInformation("OutboxProcessor started.");
-
+        _logger.LogInformation("OutboxProcessor started — polling every 5 seconds.");
         while (!stoppingToken.IsCancellationRequested)
         {
-            try
-            {
-                await ProcessOutboxEventsAsync();
-            }
-            catch (Exception ex)
-            {
-                _logger.LogError(ex, "OutboxProcessor encountered an error.");
-            }
-
-            // Wait before next poll
+            try { await ProcessOutboxEventsAsync(); }
+            catch (Exception ex) { _logger.LogError(ex, "OutboxProcessor error."); }
             await Task.Delay(_interval, stoppingToken);
         }
-
-        _logger.LogInformation("OutboxProcessor stopped.");
     }
 
     private async Task ProcessOutboxEventsAsync()
     {
-        // Use a new scope per execution — DbContext is scoped, BackgroundService is singleton
-        using var scope       = _scopeFactory.CreateScope();
-        var outboxRepo        = scope.ServiceProvider.GetRequiredService<IOutboxRepository>();
-
-        var unprocessed = await outboxRepo.GetUnprocessedAsync(batchSize: 10);
-
+        using var scope  = _scopeFactory.CreateScope();
+        var outboxRepo   = scope.ServiceProvider.GetRequiredService<IOutboxRepository>();
+        var unprocessed  = await outboxRepo.GetUnprocessedAsync(batchSize: 10);
         if (!unprocessed.Any()) return;
 
-        _logger.LogInformation(
-            "OutboxProcessor found {Count} unprocessed events.", unprocessed.Count);
+        _logger.LogInformation("OutboxProcessor: {Count} events found.", unprocessed.Count);
 
-        foreach (var outboxEvent in unprocessed)
+        IConnection? connection = null;
+        IModel? channel = null;
+        try
         {
-            try
+            var factory = new ConnectionFactory
             {
-                // ── Publish to message broker ──────────────────────────────
-                // In Week 5 this will publish to RabbitMQ
-                // For now — log the event (simulate publish)
-                await PublishEventAsync(outboxEvent.EventType, outboxEvent.Payload);
+                HostName = _config["RabbitMQ:Host"] ?? "localhost",
+                Port     = int.Parse(_config["RabbitMQ:Port"] ?? "5672"),
+                UserName = _config["RabbitMQ:Username"] ?? "guest",
+                Password = _config["RabbitMQ:Password"] ?? "guest",
+                DispatchConsumersAsync = true
+            };
+            connection = factory.CreateConnection("SmartCart.OutboxProcessor");
+            channel    = connection.CreateModel();
+            channel.ExchangeDeclare(ExchangeName, ExchangeType.Topic, durable: true);
 
-                // Mark as processed
-                await outboxRepo.MarkProcessedAsync(outboxEvent.Id);
-
-                _logger.LogInformation(
-                    "OutboxEvent processed. Id: {Id}, Type: {Type}",
-                    outboxEvent.Id, outboxEvent.EventType);
-            }
-            catch (Exception ex)
+            foreach (var outboxEvent in unprocessed)
             {
-                // Don't throw — mark as failed and retry on next poll
-                await outboxRepo.MarkFailedAsync(outboxEvent.Id, ex.Message);
+                try
+                {
+                    var body       = Encoding.UTF8.GetBytes(outboxEvent.Payload);
+                    var properties = channel.CreateBasicProperties();
+                    properties.Persistent  = true;
+                    properties.ContentType = "application/json";
+                    properties.MessageId   = outboxEvent.Id.ToString();
 
-                _logger.LogError(ex,
-                    "Failed to process OutboxEvent {Id}. RetryCount will increment.",
-                    outboxEvent.Id);
+                    channel.BasicPublish(ExchangeName, outboxEvent.EventType, properties, body);
+                    await outboxRepo.MarkProcessedAsync(outboxEvent.Id);
+                    _logger.LogInformation("Published: {EventType} | OutboxId: {Id}", outboxEvent.EventType, outboxEvent.Id);
+                }
+                catch (Exception ex)
+                {
+                    await outboxRepo.MarkFailedAsync(outboxEvent.Id, ex.Message);
+                    _logger.LogError(ex, "Failed to publish OutboxEvent {Id}.", outboxEvent.Id);
+                }
             }
         }
-    }
-
-    private Task PublishEventAsync(string eventType, string payload)
-    {
-        // ── Week 5: Replace this with RabbitMQ publish ────────────────────
-        // var channel = _rabbitMQ.CreateChannel();
-        // channel.BasicPublish(exchange: "smartcart", routingKey: eventType, body: payload);
-
-        // For now — simulate with a small delay
-        _logger.LogInformation(
-            "[SIMULATED PUBLISH] EventType: {EventType} | Payload: {Payload}",
-            eventType, payload[..Math.Min(100, payload.Length)] + "...");
-
-        return Task.CompletedTask;
+        finally
+        {
+            channel?.Close(); channel?.Dispose();
+            connection?.Close(); connection?.Dispose();
+        }
     }
 }
